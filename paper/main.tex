@@ -9,6 +9,7 @@
 \usepackage{microtype}
 \usepackage{xcolor}
 \usepackage[numbers,sort&compress]{natbib}
+\PassOptionsToPackage{hyphens}{url}  % let the long repo URL break at hyphens
 \usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
 \usepackage{caption}
 \captionsetup{font=small,labelfont=bf}
@@ -142,7 +143,7 @@ not a short-length artifact.
 \end{enumerate}
 
 We release all code, training and evaluation harnesses, probe suites, and
-result artifacts.\footnote{\todo{repository URL}}
+result artifacts.\footnote{\url{https://github.com/K144U/The-Wrong-Loop-Depth-Recurrence-Learns-Sequential-State-Tracking-Unless-the-Loop-Budget-Forbids-It}}
 
 \section{Related Work}
 \label{sec:related}
@@ -723,7 +724,8 @@ confer efficient computation; pressure does.
 figure code, PBS job scripts, and the complete result artifacts (75
 training runs, each with a dense loop-ladder evaluation, and 19 wavefront
 probes: 9 on converged checkpoints, 10 across training) are
-released at \todo{repository URL}.
+released at
+\url{https://github.com/K144U/The-Wrong-Loop-Depth-Recurrence-Learns-Sequential-State-Tracking-Unless-the-Loop-Budget-Forbids-It}.
 
 \paragraph{Acknowledgments.}  \todo{acknowledgments: advisor, HPC cluster
 support}
