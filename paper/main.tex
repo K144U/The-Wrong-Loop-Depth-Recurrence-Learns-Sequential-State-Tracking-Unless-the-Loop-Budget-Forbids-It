@@ -1,0 +1,970 @@
+\documentclass[11pt]{article}
+
+% ---- arXiv preprint layout -------------------------------------------------
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{figures/}{../figures/}}
+
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\Tstar}{T^{*}}
+\newcommand{\nmax}{n_{\max}}
+\newcommand{\Sfive}{S_5}
+\newcommand{\Afive}{A_5}
+
+\title{\bf The Wrong Loop:\\
+Depth Recurrence Learns Sequential State Tracking\\
+Unless the Loop Budget Forbids It}
+
+\author{%
+  K144U\\
+  \todo{finalize author list, affiliations, and advisor acknowledgments}
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Log-depth looped transformers provably express the $O(\log n)$ associative
+(parallel-prefix) solution to finite-group state tracking, and feed-forward
+language models learn hierarchical solutions to the same tasks.  Yet looped
+transformers trained on state tracking are reported to learn the $O(n)$
+sequential scan.  We confirm this with unusual sharpness: on prefix products
+over $\Sfive$ and $\Afive$, every from-scratch 5M seed solves length $n$ at
+exactly $\Tstar\!=\!n$ loops, with accuracy near chance for every
+$T<n$, and a linear probe shows the running prefix at position $i$ becoming
+decodable at loop $\approx i$ (a diagonal ``wavefront'').  We then ask why,
+and what flips it.  Our pre-registered mechanism hypothesis fails: restoring
+loop-conditional computation via sinusoidal loop-index encoding or per-loop
+FiLM leaves the scan intact on every trained seed.  What flips it is
+infeasibility: training under a hard loop budget $T=\lceil c\log_2 n\rceil$
+induces an efficient algorithm ($\Tstar\!\approx\!3\log_2 n$; length 32
+solved in 12 loops instead of 32; wavefront slope halved; accuracy that
+peaks and then \emph{declines} with extra loops, which no scan can do).
+With 10 seeds per budget, induction is essentially certain at tight budgets
+(10/10 at $c{=}1.5$) and decays to a lottery under slack (6/10 at $c{=}3$).
+Training-dynamics probes explain why: the model \emph{always learns the
+sequential scan first} and compresses it only when the length curriculum
+outgrows the budget.  The results replicate on a second non-solvable group,
+persist at $3\times$ and $10\times$ scale, and track the curriculum out to
+$n{=}64$.  The barrier to efficient state tracking in depth-recurrent models
+is therefore not expressibility and not weight-tying symmetry, but a
+lazy optimization path that only resource pressure interrupts.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+State tracking is the canonical computation that separates genuinely
+sequential models from parallelizable ones.  Composing a sequence of
+permutations from the symmetric group $\Sfive$ is $\mathsf{NC}^1$-complete
+\citep{barrington1989}: it cannot be done by constant-depth circuits, but a
+logarithmic-depth circuit of associative merges solves it via parallel
+prefix computation \citep{ladner1980}.  For transformers this creates a
+clean dichotomy.  A depth-recurrent (``looped'') transformer that reuses a
+weight-tied block $T$ times \citep{dehghani2018universal,geiping2025huginn,
+zhu2025scaling} can express the parallel-prefix solution with $T=O(\log n)$
+loops \citep{merrill2025logdepth}; the alternative is the sequential scan,
+which folds one element into a running state per loop and needs $T=O(n)$.
+Feed-forward language models, when they learn permutation composition at
+all, learn hierarchical, associative-style solutions \citep{li2025track}.
+Looped transformers, where the associative solution is not only expressible
+but seemingly natural (the same block applied at every level of a merge
+tree), have been reported to learn the sequential scan instead: loop count
+scales linearly with sequence length, and efficient state tracking in
+latent-recurrent architectures was recently posed as an open challenge
+\citep{movahedi2026fprm}.
+
+This paper takes that tension seriously as an object of study.  We train
+small looped transformers (5M to 50M parameters) from scratch on prefix
+products over finite groups, measure \emph{which algorithm} they learn with
+a behavioral loop-ladder and a mechanistic probe, and run pre-registered
+interventions to find out what controls the choice.  Our contributions:
+
+\begin{enumerate}
+\item \textbf{The sharpest replication of the sequential default we are
+aware of} (\S\ref{sec:baseline}).  Under the standard training regime
+($T{=}n$ loops for length-$n$ sequences), every 5M seed on both
+non-solvable groups ($\Sfive$, $\Afive$) learns exactly $\Tstar(n)=n$:
+accuracy stays near chance below the threshold and jumps to $1.0$ at
+$T=n$ (razor-sharp on five of six seeds; one $\Afive$ seed softens over
+the final two loops), including on held-out transition pairs, and the
+default persists at 15M and 50M.  A linear probe on the loop-indexed latents shows the
+prefix state at position $i$ becoming decodable at loop $\approx i$: the
+model runs a literal scan, one token per loop
+(Figure~\ref{fig:wavefront}, left).
+\item \textbf{A falsified mechanism hypothesis} (\S\ref{sec:hb1}).  We
+pre-registered the hypothesis that the scan wins because weight-tying
+penalizes loop-conditional computation, predicting that restoring it
+(sinusoidal loop-index encoding, or per-loop FiLM modulation) would shift
+models toward the associative solution.  It does not: FiLM leaves
+$\Tstar{=}n$ exactly on 3/3 seeds, and loop-index encoding leaves the scan
+intact on 5/5 trained seeds while adding a training-collapse failure mode.
+\item \textbf{Budget-induced efficiency} (\S\ref{sec:hb2}).  Training under
+a hard budget $T=\lceil c\log_2 n\rceil$ induces a fundamentally different
+algorithm: $\Tstar\approx 3\log_2 n$ (length 32 solved in 12 loops), probe
+wavefront slope halved with late positions resolved in parallel, and a
+diagnostic no scan can produce: accuracy \emph{peaks and then declines} as
+loops increase past the learned horizon.  This answers the open challenge
+of \citet{movahedi2026fprm} in the constructive direction.
+\item \textbf{A reliability curve, not just an existence proof}
+(\S\ref{sec:reliability}).  With 10 seeds per budget, the efficient
+algorithm is induced 10/10 times at $c{=}1.5$, 9/10 at $c{=}2$ and
+$c{=}2.5$, and 6/10 at $c{=}3$; with no budget it is induced 0/11 times.
+Feasible-but-tight budgets make efficiency near-certain; slack turns it
+into a seed lottery.  Competence over the full trained length range
+(``reach'') is a second, largely independent lottery that budget tightness
+does not fix.
+\item \textbf{The wrong loop comes first} (\S\ref{sec:dynamics}).  Probing
+checkpoints across training shows the budget-constrained model \emph{first}
+lays down the sequential diagonal (slope $1.05$ at step 8k) while the
+length curriculum is still short, and compresses it into the efficient
+wavefront (slope $0.53$) only once the curriculum outgrows what the budget
+can scan.  Efficiency is learned by \emph{repairing} the scan under
+pressure, not found directly; this explains mechanistically why slack
+budgets fail.
+\item \textbf{Robustness}: everything replicates on $\Afive$
+(\S\ref{sec:breadth}), the efficient coefficient is stable at 15M and 50M
+parameters while the sequential default persists at scale, an abelian
+control ($\mathbb{Z}_{60}$) shows the strict scan is specific to
+non-solvable groups, and with a longer curriculum the induced algorithm
+tracks it to $n{=}64$ ($\Tstar{=}13$ vs.\ 64 sequential), so the effect is
+not a short-length artifact.
+\end{enumerate}
+
+We release all code, training and evaluation harnesses, probe suites, and
+result artifacts.\footnote{\todo{repository URL}}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Looped and depth-recurrent transformers.}
+Reusing a weight-tied block decouples compute from parameters
+\citep{dehghani2018universal,graves2016act}, supports algorithmic
+extrapolation by running more iterations at test time
+\citep{schwarzschild2021,bansal2022}, and has been scaled to pretrained
+language models with latent recurrence \citep{geiping2025huginn,
+zhu2025scaling,bae2025mor}.  On the theory side, looped transformers can
+emulate programmable computers \citep{giannou2023programmable}, log-depth
+suffices for regular-language state tracking and graph connectivity
+\citep{merrill2025logdepth}, and looping a shallow block recovers much of the
+benefit of physical depth on reasoning tasks \citep{saunshi2025reasoning}.
+Closest to our H-B1 intervention, \citet{xu2024expressive} characterize the
+approximation limits of the tied loop and show that conditioning the block on
+a timestep encoding provably enlarges the expressible function class, with the
+gain growing in the number of iterations; we test the learning-time
+counterpart of that claim and find it does not transfer
+(\S\ref{sec:hb1}).  \citet{fan2025looped} show looped training helps length
+generalization on algorithmic tasks when the loop count scales with problem
+size; our results locate a regime where the \emph{scaling rule itself}
+determines which algorithm is learned.
+
+\paragraph{State tracking as a probe of computation.}
+Word problems over finite groups separate complexity classes cleanly
+\citep{barrington1989,merrill2024illusion}, and have become the standard
+testbed for whether sequence models maintain latent world state.
+\citet{liu2023shortcuts} show shallow non-recurrent transformers learn
+constant-depth ``shortcut'' solutions to automata; \citet{li2025track} show
+feed-forward LMs learn an associative, hierarchical algorithm for
+permutation composition (with probing methodology we adapt to loop-indexed
+latents); \citet{movahedi2026fprm} observe linear loops-vs-length scaling in looped
+models on $\Sfive$ and pose efficient latent state tracking as an open
+challenge.  We give that observation its mechanistic diagnosis (a literal
+one-token-per-loop scan), show which levers do not move it, and show a
+budget schedule that does.
+
+\paragraph{Curricula and resource pressure.}
+Length curricula are standard for hard algorithmic tasks
+\citep{bengio2009curriculum}.  Our budget intervention is closest in spirit
+to training-time compute constraints: rather than rewarding early exit
+\citep{graves2016act}, it makes the inefficient algorithm \emph{infeasible}
+during training, changing which solution gradient descent can settle on.
+The training dynamics we observe (a sequential phase followed by
+compression under pressure) echo phase-transition phenomena in algorithmic
+learning \citep{power2022grokking}, but with the transition gated by an
+external resource constraint rather than regularization.
+
+\section{Setup}
+\label{sec:setup}
+
+\paragraph{Tasks.}
+A task instance is a sequence of group elements $g_1,\dots,g_n$ drawn
+uniformly from a finite group $G$; the label at \emph{every} position $i$
+is the running prefix product $g_1 g_2\cdots g_i$.  Solving position $i$
+therefore requires tracking the group state through $i$ compositions.  We
+use four groups: $\Sfive$ (order 120, non-solvable, $\mathsf{NC}^1$-complete;
+the headline task), $\Afive$ (order 60, non-solvable), $\mathbb{Z}_{60}$
+(abelian control), and $\mathbb{Z}_2$ (parity; pipeline anchor, not
+reported).  Element indices double as token ids (vocabulary $|G|+1$
+including BOS).  Following recent state-tracking evaluation practice
+\citep{lee2026heldout}, we hold out a fixed 5\% of ordered transition pairs
+$(a,b)$: they never appear adjacently in training sequences, and a
+dedicated eval split forces at least one held-out pair per sequence, so
+local transition memorization cannot masquerade as state tracking.  The
+held-out pair set is fixed across all runs of the study.
+
+\paragraph{Model.}
+A GPT-2-style decoder block (causal attention with RoPE, pre-LN,
+$d_{\mathrm{ff}}=4d$) applied $T$ times with tied weights.  The input
+embeddings are re-added to the state at every loop (input injection, as in
+Huginn \citep{geiping2025huginn}).  Size presets: 5M ($d{=}640$, 10 heads),
+15M ($d{=}1088$, 16 heads), 50M ($d{=}2048$, 16 heads), all with a single
+tied block and no untied prelude or coda layers.  Two ``un-tying'' knobs
+implement the H-B1 intervention: (i) \emph{loop-index encoding}, a
+sinusoidal embedding of the loop index $k$ added to the state each
+iteration; (ii) \emph{FiLM}, a learned map from the loop-index embedding to
+a per-channel affine $(1{+}\gamma_k, \beta_k)$ applied to the state before
+each loop.  Both give the tied block the ability to behave differently at
+different loops.
+
+\paragraph{Training.}
+AdamW ($\beta=(0.9,0.95)$, weight decay $0.1$), lr $10^{-3}$ with cosine
+decay and 100-step warmup, gradient clipping $1.0$, bf16 autocast, batch
+256, 40{,}000 steps.  Each batch uses a single length $n$ sampled uniformly
+from $[4, n_{\mathrm{cap}}]$, with the cap ramped linearly from 4 to
+$\nmax{=}32$ over the first 60\% of training (24k steps) and held there;
+this length curriculum is necessary, as from-scratch training at fixed
+$n{=}16$ fails on $\Sfive$ outright.  Loss is cross-entropy at every
+position.  The training loop count is set by a schedule: the
+\textbf{baseline} uses $T{=}n$ (exactly enough loops for a sequential
+scan); the \textbf{budget intervention} uses the hard cap
+$T=\lceil c\log_2 n\rceil$ for $c\in\{1,1.5,2,2.5,3\}$ (at $n{=}32$:
+$T=5,8,10,13,15$, all far below the 32 a scan needs).
+
+\paragraph{Measuring the learned algorithm: the loop ladder.}
+After training we measure, for each length
+$n\in\{4,8,12,16,24,32,40,48,64\}$, last-position accuracy over a dense
+ladder of inference loop counts ($T=1..32$ densely, then every 4 up to
+$1.5n$, plus $n/2$, $n$, $2n$), on 512 fresh sequences per $(n,T)$ cell.
+$\Tstar(n)$ is the smallest $T$ reaching accuracy $\ge 0.9$; held-out-pair
+accuracy is recorded at $\Tstar$.  The linear slope of $\Tstar$ vs.\ $n$
+over solved lengths is the behavioral algorithm label: a sequential scan
+gives slope $1$, a parallel-prefix solution gives a slope that vanishes as
+$n$ grows (its $\Tstar$ is logarithmic).  We also report \emph{reach}, the
+largest length solved at any tested $T$.  For seed-level classification we
+call a run \emph{efficient} if its slope is $\le 0.6$ and \emph{sequential}
+if $\ge 0.8$; the gap is \emph{mixed}.
+
+\paragraph{Measuring the learned algorithm: the wavefront probe.}
+Following the probing methodology of \citet{li2025track} ported to
+loop-indexed latents, we collect hidden states at every (loop $k$, position
+$i$) for 4{,}000 fresh sequences at $n{=}16$, $T{=}16$, and train a
+multiclass linear probe per cell to decode the running prefix product
+$g_1\cdots g_i$ (70/30 train/test split, standardized features).
+$\mathrm{solve\_loop}(i)$ is the earliest loop at which position $i$'s
+prefix is decodable at $\ge 0.9$ test accuracy.  A sequential scan yields
+$\mathrm{solve\_loop}(i)\approx i$ (a diagonal wavefront, slope 1); an
+associative algorithm yields a compressed, sub-linear front.  A secondary
+\emph{block-product ladder} probes, at the final position, for products of
+the last $2,4,8,16$ elements across loops; a textbook parallel-prefix
+circuit would solve width $2^k$ at loop $\approx k$.
+
+\paragraph{Statistics and reporting.}
+Every headline claim is run at 3 seeds minimum; the budget-reliability
+analysis uses 10 seeds per budget with Wilson 95\% intervals.  All runs,
+evaluation JSONs, and probe artifacts are released.  Hypotheses H-B1 and
+H-B2 and the intervention success criteria were pre-registered in the
+project plan before the intervention runs; \S\ref{sec:scorecard} scores
+them, including the criterion the positive result does \emph{not} meet.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{The wrong loop: the sequential scan, exactly}
+\label{sec:baseline}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{r r | r r r | r}
+\toprule
+ & budget & \multicolumn{3}{c|}{$\Tstar(n)$, baseline regime ($T{=}n$ training)}
+ & $\Tstar(n)$, budget $c{=}2$ \\
+$n$ & $\lceil 2\log_2 n\rceil$ & baseline (3 seeds) & loop-enc & FiLM (3
+seeds) & (seed 0) \\
+\midrule
+4  & 4  & 4  & 4  & 4  & 3 \\
+8  & 6  & 8  & 7  & 8  & 5 \\
+12 & 8  & 12 & 11 & 12 & 7 \\
+16 & 8  & 16 & 14 & 16 & 8 \\
+24 & 10 & 24 & 21 & 24 & 10 \\
+32 & 10 & 32 & 30 & 32 & 12 \\
+\midrule
+slope & & 1.000 & 0.919 & 1.000 & 0.309 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Minimum loops to solve length $n$ on $\Sfive$
+($\Tstar$, accuracy $\ge .9$).}  Baseline and FiLM: every seed identical,
+$\Tstar{=}n$ exactly.  Loop-index encoding (seed 0 shown) shaves 1 to 3
+loops on 2 of 5 trained seeds and changes nothing structurally.  The
+$c{=}2$ log-budget model solves $n{=}32$ in 12 loops; its $\Tstar$ fits
+$2.97\log_2 n - 3.46$ (corr $0.990$).  A5 baselines (3 seeds) are also
+exactly $\Tstar{=}n$ (\S\ref{sec:breadth}).}
+\label{tab:tstar}
+\end{table}
+
+Under the baseline regime the looped model learns $\Sfive$ prefix products
+perfectly within its trained range: at $n{=}32$, in-distribution and
+held-out-pair accuracy are both $1.0$.  But the loop ladder
+(Table~\ref{tab:tstar}) shows \emph{how}: $\Tstar(n)=n$ exactly, on every
+seed, on both $\Sfive$ (3/3) and $\Afive$ (3/3).  The threshold is razor
+sharp: at $n{=}32$, accuracy is ${\le}.012$ for \emph{every} $T\le 31$ and
+$1.000$ at $T{=}32$, and on five of the six seeds no sub-threshold cell at
+any length exceeds $.05$ (the exception, one $\Afive$ seed, softens over
+the final two loops, reaching $.40$ at $T{=}31$ before $.98$ at $T{=}32$).
+The model is not approximately linear in its loop use; it computes exactly
+one token per loop.
+
+The wavefront probe confirms this mechanically
+(Figure~\ref{fig:wavefront}, left): the prefix state at position $i$
+becomes linearly decodable at loop $\approx i$
+($\mathrm{solve\_loop} = 0,2,3,4,\dots,16$; slope $1.02$;
+$\mathrm{corr}_{\mathrm{lin}}=.999 > \mathrm{corr}_{\log}=.950$), and the
+block-product ladder finds no intermediate block products at any loop:
+widths 2, 4, and 8 are never decodable (test accuracy ${\le}.06$
+throughout), while the width-16 product appears only at loop 16, i.e.\ as
+the full prefix itself.  The identical probe signature appears on a second
+$\Sfive$ seed and on $\Afive$ (slope $1.02$ in both).  This is the
+sequential scan, implemented literally.
+
+Two further baseline observations matter later.  First, the scan
+\emph{generalizes as a scan}: two of three 15M baseline seeds solve
+$n{=}40 > \nmax$ (at $\Tstar{=}40$ and $\Tstar{=}44$), extending the
+diagonal beyond the training range.  Second, nothing about scale changes the default: the 50M baseline
+is also exactly $\Tstar{=}n$.
+
+\subsection{Un-tying the loop does not flip it: H-B1 falsified}
+\label{sec:hb1}
+
+Why does a weight-tied network prefer the scan?  Our pre-registered
+hypothesis (H-B1) was that the associative solution requires
+\emph{loop-conditional} behavior (do different things at different levels
+of the merge tree), which weight-tying penalizes, whereas the scan applies
+the same local update at every loop.  The knob is not ad hoc:
+\citet{xu2024expressive} prove that a timestep encoding strictly enlarges what
+the looped architecture can approximate, and that the advantage grows with the
+number of iterations, so loop-index conditioning is the theoretically
+motivated form of un-tying.  The corollary is testable: restoring
+loop-conditional computation should shift models toward the associative
+solution.  It does not.
+
+With sinusoidal loop-index encoding, 5 of 6 seeds train to full accuracy
+and \emph{all five} remain sequential: three are $\Tstar{=}n$ exactly, two
+shave 1 to 3 loops ($\Tstar\!\approx\!n{-}2$, slope $0.92$ to $0.93$) without
+changing the linear structure; the sixth seed collapses (never learns,
+accuracy ${\approx}.05$ everywhere), so the knob adds an instability
+without adding parallelism.  With FiLM conditioning, the strongest cheap
+un-tying we could construct (a learned per-loop affine over all channels),
+all 3 seeds are $\Tstar{=}n$ \emph{exactly}, batch-matched to the
+baseline.\footnote{An earlier FiLM run at half batch size appeared to
+extend the scan's reach to $n{=}48$; at matched batch size the effect
+vanishes, so we do not claim it.}  The wavefront probe on loop-enc seeds
+shows the same diagonal.
+
+The ability to condition on the loop index is therefore not the binding
+constraint.  Loop-index conditioning provably enlarges what the tied
+architecture can express \citep{xu2024expressive}; our finding is that this
+does not change what gradient descent selects from it.  Expressive headroom
+and learned algorithm come apart here exactly as they do for the log-depth
+construction itself.  Whatever makes the scan win survives the removal of the
+symmetry that H-B1 blamed, and the honest conclusion is that H-B1's
+corollary is falsified (\S\ref{sec:scorecard}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{wavefront_s5.pdf}
+\caption{\textbf{Centerpiece: the prefix-state wavefront on $\Sfive$
+($n{=}16$).}  Linear-probe accuracy for the running prefix at (loop $k$,
+position $i$); white markers trace the earliest solving loop per position;
+the red dashed line is the sequential $y{=}x$.  \emph{Left}: the baseline
+rides the diagonal exactly (slope $1.02$): one token per loop.
+\emph{Right}: the $c{=}2$ budget-trained model resolves position 16 by
+loop 8 with a compressed, plateauing front (slope $0.53$): a fundamentally
+more parallel algorithm, not a faster scan.}
+\label{fig:wavefront}
+\end{figure}
+
+\subsection{Infeasibility flips it: hard log budgets induce an efficient
+loop}
+\label{sec:hb2}
+
+H-B2 conjectured that under a hard training budget
+$T=\lceil c\log_2 n\rceil$ the scan cannot reach low loss (it can only
+track $\approx T$ of $n$ tokens), so the model either finds an efficient
+solution or fails.  At $c{=}2$ the constructive branch wins.  The trained
+model solves every length in its curriculum with
+$\Tstar \approx 2.97\log_2 n - 3.46$ ($\mathrm{corr}_{\log}=.990$): 12
+loops at $n{=}32$ where the scan needs 32 (Table~\ref{tab:tstar}).  Across
+the 9 of 10 seeds that learn an efficient solution at $c{=}2$, the fitted
+coefficient lies in $[2.2, 3.1]$: a consistent
+``$\approx 3\log_2 n$'' law.
+
+Three diagnostics establish that this is a different algorithm rather than
+a compressed scan:
+\begin{itemize}
+\item \textbf{Non-monotone loop response.}  At $n{=}32$ accuracy rises to a
+peak of $.963$ at $T{=}13$ and then \emph{declines} steadily to $.723$ at
+$T{=}64$.  For a scan, extra loops are idempotent (the baseline holds
+$1.000$ at $T{=}64$); a declining response means the computation has a
+finite horizon past which iterating the block leaves its own fixed-point
+structure.  Notably, the peak sits 2 to 3 loops \emph{above} the largest
+budget ever trained ($T{=}10$): the efficient circuit benefits from a
+little extra iteration before degrading.
+\item \textbf{Wavefront compression.}  The probe (Figure~\ref{fig:wavefront},
+right) shows position 16 decodable at loop 8, late positions resolving in
+pairs, and slope $0.53$ vs.\ the baseline's $1.02$, with
+$\mathrm{corr}_{\log} > \mathrm{corr}_{\mathrm{lin}}$.  Tighter budgets
+compress further: the $c{=}1.5$ model's front has slope $0.37$, and on
+$\Afive$ ($c{=}2$) slope $0.33$ with position 16 solved at loop 6.
+\item \textbf{Partial block-product ladder.}  At the final position the
+width-16 product becomes decodable at loop 8 (baseline: loop 16).
+Intermediate widths are mostly \emph{not} stably decodable on $\Sfive$,
+so the learned circuit is hierarchical but not the textbook parallel-prefix
+tree; interestingly, the $\Afive$ budget model does show the first rungs of
+the textbook ladder (width 2 at loop 1, width 4 at loop 2).  We
+return to this honestly in \S\ref{sec:limitations}.
+\end{itemize}
+
+Held-out transition-pair accuracy at $\Tstar$ matches in-distribution
+within $.03$ at every solved length (e.g., $.908$ vs.\ $.926$ at
+$n{=}32$), so the efficient solution is a genuine composition algorithm,
+not pair memorization.
+
+\subsection{The dose-response: efficiency is reliable only in a budget
+window}
+\label{sec:reliability}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{csweep_s5.pdf}
+\caption{\textbf{Budget sweep on $\Sfive$} (10 seeds per $c\ge 1.5$, 3 at
+$c{=}1$; dots = seeds, ticks = means).  \emph{Left}: slope of $\Tstar(n)$;
+the sequential reference is 1.  \emph{Right}: reach (largest solved
+length).  $c{=}1$ budgets are infeasible (sub-linear slopes but reach
+${\le}16$); $c\in[1.5,2.5]$ reliably produces efficient slopes; at $c{=}3$
+a cluster of seeds reverts to the sequential line.}
+\label{fig:csweep}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{reliability_budget_s5.pdf}
+\caption{\textbf{Reliability of algorithm induction} (10 seeds per budget).
+\emph{Left}: seed classification by $\Tstar$ slope (efficient ${\le}.6$,
+sequential ${\ge}.8$) with $P(\text{efficient})$ and Wilson 95\% intervals:
+10/10, 9/10, 9/10, 6/10 for $c=1.5,2,2.5,3$.  \emph{Right}: reach per seed;
+the reach lottery is largely independent of the algorithm class and is not
+fixed by tighter budgets.}
+\label{fig:reliability}
+\end{figure}
+
+Figure~\ref{fig:csweep} maps the full budget sweep.  Three regimes emerge.
+At $c{=}1$ ($T{=}5$ at $n{=}32$) the budget is infeasible: all seeds learn
+sub-linear $\Tstar$ laws but solve only up to $n\in[12,16]$.  In the window
+$c\in[1.5, 2.5]$ the efficient algorithm is induced almost surely: 10/10
+seeds at $c{=}1.5$, 9/10 at $c{=}2$, 9/10 at $c{=}2.5$
+(Figure~\ref{fig:reliability}), with fitted coefficients tightening as the
+budget tightens (medians ${\approx}2.4$, $2.7$, $3.7\,\log_2 n$
+respectively).  At $c{=}3$ ($T{=}15$ at $n{=}32$) induction degrades to a
+lottery: 6/10 efficient, 3/10 on the sequential line (slopes
+$1.00$ to $1.08$), 1/10 mixed.  For calibration, the no-budget regimes give
+0/11: baseline 3, FiLM 3, and the 5 trained loop-enc seeds, all
+sequential.
+Efficiency is thus a \emph{dose-response} in budget tightness, and the
+transition is in \emph{reliability}, not in the character of individual
+solutions: each seed lands on one algorithm or the other, visibly so in
+the probe (\S\ref{sec:dynamics}).
+
+An honest second axis: \textbf{reach is its own lottery.}  Even where the
+efficient algorithm is certain, only about half the seeds solve the full
+trained range ($n{=}32$ reached by 5/10, 5/10, 3/10, 5/10 seeds for
+$c=1.5,2,2.5,3$); the rest stop at $n\in[12,24]$.  This is not
+measurement truncation (every ladder tests $n{=}32$ out to $T{=}64$): 16
+of the 22 sub-reach seeds sit near chance at $n{=}32$ (median best
+accuracy $.045$ over all tested $T$), though 6 land between $.38$ and
+$.89$, just under the solve threshold, so a minority of reach numbers are
+borderline rather than hard failures.  Slope class and reach are nearly orthogonal
+(Figure~\ref{fig:reliability}, right).  Budget pressure selects the
+algorithm; it does not guarantee competence over the whole curriculum at
+5M parameters.  We report both axes separately throughout and flag reach
+as the main open weakness of the intervention
+(\S\ref{sec:scorecard}).
+
+\subsection{Breadth: a second group, an abelian control, scale, and longer
+curricula}
+\label{sec:breadth}
+
+\paragraph{$\Afive$ replication.}  On the second non-solvable group both
+headline results replicate cleanly: baselines are $\Tstar{=}n$ exactly
+(3/3 seeds), and $c{=}2$ budgets induce efficient laws on 3/3 seeds
+($2.28$ to $2.57\log_2 n$; reach 32, 32, 24), with the probe pair (diagonal
+slope $1.02$ vs.\ compressed $0.33$) mirroring $\Sfive$.
+
+\paragraph{Abelian control.}  On $\mathbb{Z}_{60}$ the baseline is
+\emph{already} partially parallel ($\Tstar$ slope $0.65$; $n{=}32$ solved
+at $T{=}21 < 32$), and the $c{=}2$ budget yields $1.91\log_2 n$.  The
+strict one-token-per-loop scan is therefore specific to the non-solvable
+groups, consistent with the complexity-theoretic picture: for abelian
+prefix problems parallel shortcuts are easy to find, and gradient descent
+partially finds them without pressure.
+
+\paragraph{Scale.}  At 15M and 50M parameters the sequential default
+persists (15M: $\Tstar{=}n$ exactly through $\nmax$ on 2/3 seeds, of
+which one extends exactly to $n{=}40$ and the other solves $n{=}40$ at
+$\Tstar{=}44$; plus one degenerate slower-than-scan seed; 50M:
+$\Tstar{=}n$ exactly), and the
+$c{=}2$ efficient coefficient is stable across scale ($1.9$ to
+$2.9\log_2 n$ at 15M, $2.1$ to $2.9$ at 50M).  Reach remains
+seed-lottery-like at every size (a 15M budget seed reaches $n{=}40$, past
+its own curriculum; two 50M seeds stall at 16).  Scale neither cures the
+default nor destroys the intervention.
+
+\paragraph{Longer curriculum.}  Doubling the curriculum to $\nmax{=}64$
+(same budget rule, same 40k steps) yields an efficient law over the whole
+range: every length $4..64$ solved, $\Tstar{=}13$ at $n{=}64$ (vs.\ 64
+sequential), slope $0.17$, fit $2.53\log_2 n$.  The induced efficiency
+tracks the curriculum rather than exploiting small lengths, answering the
+in-range scaling version of the objection; extrapolation \emph{beyond} the
+curriculum remains open (\S\ref{sec:limitations}).
+
+\subsection{The wrong loop comes first: training dynamics and the seed
+lottery}
+\label{sec:dynamics}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{dynamics_s5_c2.pdf}
+\caption{\textbf{Training dynamics of the wavefront} ($c{=}2$, $\Sfive$,
+probes on 10 checkpoints).  Almost nothing is decodable before step 4k;
+at 8k the model has laid down the sequential diagonal (slope $1.05$) while
+the curriculum is still short; compression to the efficient front (slope
+$0.53$) happens as the curriculum outgrows what the budget can scan.}
+\label{fig:dynamics}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{bimodal_s5_c3.pdf}
+\caption{\textbf{The seed lottery under a slack budget, mechanistically}
+($c{=}3$, $\Sfive$, $n{=}16$).  Two seeds, same budget: seed 0 rides the
+sequential diagonal (slope $1.05$) and never resolves position 16; seed 1
+found the compressed front (slope $0.63$), resolving everything by loop
+10.}
+\label{fig:bimodal}
+\end{figure}
+
+Probing 10 checkpoints of the $c{=}2$ run (Figure~\ref{fig:dynamics})
+answers \emph{when} the efficient algorithm appears, and the answer
+reframes the whole phenomenon.  Through step 4k almost no prefix state is
+decodable.  By step 8k the model has learned a \emph{sequential scan}
+(slope $1.05$, 11 of 16 positions on the diagonal), even though it is
+training under the log budget.  The scan is attractive early because
+every position is supervised, so a \emph{partial} scan earns most of the
+reward: with the curriculum cap near 13 at step 8k, the
+$\lceil 2\log_2 n\rceil$ budget fully covers the shortest lengths and
+$60$ to $100\%$ of positions on the rest.  As the curriculum grows, the
+covered fraction $\lceil c\log_2 n\rceil / n$ shrinks (to $0.31$ at
+$n{=}32$), and instead of failing the model \emph{compresses}: slope $0.95$ at 16k,
+$0.62$ at 24k (when the cap reaches $\nmax$), $0.53$ at 40k, with all 16
+positions resolving.  The efficient loop is not discovered fresh; it is
+the scan, renovated under pressure.
+
+This mechanism explains the reliability dose-response of
+\S\ref{sec:reliability}.  The slacker the budget, the longer the scan
+stays close to loss-optimal during the curriculum: the budget fully
+covers a scan up to $n{=}11$ at $c{=}3$ but only $n{=}3$ at $c{=}1.5$,
+and even at the end of the curriculum a partial scan still earns $47\%$
+of the per-position reward at $c{=}3$ vs.\ $25\%$ at $c{=}1.5$.  The
+deeper the model commits to the diagonal before pressure dominates, the
+likelier it is to stay there.  Figure~\ref{fig:bimodal} shows the $c{=}3$
+lottery mechanistically: two seeds under the identical budget, one
+compressed (slope $0.63$, everything solved by loop 10), one a perfect
+diagonal that never resolves the last position.  Slack budgets do not
+merely permit the wrong loop; they let it entrench.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{What actually controls the learned algorithm.}
+Three candidate explanations for the sequential default can now be
+separated.  \emph{Expressibility} was never at issue: log-depth suffices in
+theory \citep{merrill2025logdepth}, and our budget-trained models realize
+an efficient algorithm with the same tied block, so the solution exists in
+the architecture's hypothesis class and is reachable by SGD.
+\emph{Weight-tying symmetry} (H-B1) predicted that restoring
+loop-conditional computation would shift the outcome; it did not, on 8 of
+8 trained seeds across two knobs.  What remains, and what the dynamics
+directly show, is an \emph{optimization path} argument: the scan is
+learned first in every run we probed, because its loop-wise-local update
+gives the shortest gradient path from small lengths upward; once
+established it is loss-optimal whenever the budget accommodates it, and
+nothing in the training signal ever asks for anything else.  Only
+infeasibility, arriving via the interaction of a hard budget with a
+growing curriculum, forces the established scan to reorganize.  The
+inductive bias of depth recurrence toward sequential state tracking is
+thus better described as \emph{laziness} than as a representational
+preference.
+
+\paragraph{The open challenge, answered with a caveat.}
+\citet{movahedi2026fprm} pose efficient latent state tracking as an open
+challenge after observing the linear regime.  A hard
+$\lceil c\log_2 n\rceil$ training budget with a length curriculum answers
+the algorithmic part: it induces $\Tstar\approx 3\log_2 n$ state tracking
+on the $\mathsf{NC}^1$-complete task, reliably in the $c\in[1.5,2.5]$
+window, mechanistically verified, replicated across groups and scales, and
+tracking curricula to $n{=}64$.  The caveat is reach: the intervention
+selects the algorithm class but leaves a seed lottery over whether the
+model masters the full length range, and we found no budget setting that
+fixes both.  Closing the reach lottery (bigger models, longer training,
+better curricula, or auxiliary supervision) is the concrete open problem
+our results leave.
+
+\paragraph{Implications for looped language models.}
+Pretrained depth-recurrent LMs choose their loop schedules generously:
+Huginn samples random depths around a mean of 32 \citep{geiping2025huginn},
+Ouro trains at small fixed depths \citep{zhu2025scaling}.  Our results suggest
+that what such models learn to do \emph{with} their loops depends less on
+architectural details than on whether training ever makes the lazy
+solution infeasible.  If efficient latent computation is the goal, budget
+schedules tied to problem difficulty are a cheap, targeted pretraining
+lever; conversely, evaluations of looped models' ``latent reasoning''
+should check which loop-use regime the model is actually in, since the
+same architecture supports both.  In companion work we find that a
+pretrained looped LM's latent trajectory can be uniformly convergent and
+uninformative while all usable signal lives in decoding
+\citep{pathak2026convergent}; the present results show the training-time
+counterpart, where the informative structure of loop computation is set by
+the resource regime, not by the architecture's capabilities.
+
+\subsection{Pre-registration scorecard}
+\label{sec:scorecard}
+
+\begin{itemize}
+\item \textbf{RQ-B1 (replication): confirmed, sharpened.}  Linear
+loops-vs-length holds with $\Tstar{=}n$ \emph{exactly}, 3/3 seeds on
+$\Sfive$ and $\Afive$, chance below threshold, step to $1.0$ at $T{=}n$.
+\item \textbf{RQ-B2 (diagnosis): answered.}  The wavefront probe returns a
+literal one-token-per-loop scan (diagonal, slope $1.02$); the efficient
+alternative is a compressed hierarchical front (slope $0.33$ to $0.53$),
+not the textbook parallel-prefix tree.
+\item \textbf{H-B1 (loop-conditional computation): corollary falsified.}
+Loop-index encoding: 5/5 trained seeds sequential (plus 1/6 collapse).
+FiLM: 3/3 sequential, batch-matched.  We keep this result at full
+prominence because it is the paper's main negative.
+\item \textbf{H-B2(a) (budget induces efficiency): supported.}  Efficient
+algorithm induced; 10/10 seeds at $c{=}1.5$, 9/10 at $c{=}2$; mechanistic
+signature confirmed.  H-B2(b) (infeasible budgets fail informatively) also
+observed at $c{=}1$.
+\item \textbf{Pre-registered success criterion: partially met.}  Our
+intervention standard required (a) a flipped probe signature, (b)
+accuracy $\ge 95\%$ at $4\times$ the training length under log budgets,
+and (c) 3/3 seeds.  (a) holds; (c) holds for the algorithm class at
+$c\le 2$; (b) is \emph{not met}: the induced efficiency tracks lengths
+inside (and with a longer curriculum, up to) the trained range, but does
+not extrapolate $4\times$ beyond it.  We report this plainly rather than
+weakening the criterion post hoc.
+\item \textbf{RQ-B3 (dynamics): answered.}  Sequential first, compression
+under pressure; in the run we probed across training (10 checkpoints), no
+early associative phase exists to be abandoned (the pre-registered
+grokking-style alternative was wrong in direction).
+\end{itemize}
+
+\subsection{Limitations}
+\label{sec:limitations}
+
+Scale stops at 50M parameters and synthetic tasks; the bridge to pretrained
+looped LMs is argued, not demonstrated.  The efficient solutions do not
+extrapolate beyond their curriculum, and reach within the curriculum is a
+seed lottery we did not close.  Linear probes lower-bound what is
+decodable: ``not decodable'' does not mean ``not represented,'' so the
+block-ladder's missing intermediate rungs on $\Sfive$ constrain but do not
+identify the learned circuit; attention-pattern analysis and causal
+interventions are the natural next step.  The efficient/sequential
+classification thresholds (slope $0.6/0.8$) are analysis choices, and the
+per-budget counts are sensitive to them at one boundary: a stricter
+efficient cutoff of $0.5$ leaves $c\le 2$ untouched (10/10, 9/10) but
+thins $c{=}2.5$ to 4/10, because that budget's efficient seeds cluster at
+slopes near $0.5$.  Cutoff-free statistics preserve the direction: the
+median $\Tstar$ slope per budget rises $.28, .33, .50, .50$ across
+$c=1.5,2,2.5,3$, and a fully sequential cluster (slope ${\ge}.8$) appears
+only at $c{\ge}2$ (1, 1, 3 seeds).  Relatedly, for low-reach seeds the
+slope is fit on as few as 3 lengths and cannot behaviorally distinguish a
+strided scan from a log-depth algorithm; the wavefront probes confirm
+genuine compression on the seeds we probed, including a reach-24 seed,
+but we did not probe every seed.  The training-dynamics movie is a single
+run.  Finally, our budget intervention
+couples two ingredients (a hard cap and a growing curriculum); the
+dynamics indicate both matter, but we did not ablate curricula shapes.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Depth-recurrent transformers trained on $\mathsf{NC}^1$-complete state
+tracking learn the wrong loop: an exact, mechanistically verified,
+one-token-per-loop sequential scan, robust to scale and to un-tying
+interventions.  The right loop, an $O(\log n)$-style hierarchical
+algorithm, is nonetheless fully within reach of the same architecture and
+optimizer: it appears, reliably, precisely when a hard
+$\lceil c\log_2 n\rceil$ loop budget makes the scan infeasible over a
+growing length curriculum, and the training dynamics show it emerging as a
+compression of the scan the model builds first.  Recurrence does not
+confer efficient computation; pressure does.
+
+\paragraph{Reproducibility.}  All training, evaluation, probing, and
+figure code, PBS job scripts, and the complete result artifacts (75
+training runs, each with a dense loop-ladder evaluation, and 19 wavefront
+probes: 9 on converged checkpoints, 10 across training) are
+released at \todo{repository URL}.
+
+\paragraph{Acknowledgments.}  \todo{acknowledgments: advisor, HPC cluster
+support}
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{30}
+
+\bibitem[Bae et al.(2025)]{bae2025mor}
+S.~Bae et al.
+\newblock Mixture-of-recursions: Learning dynamic recursive depths for
+  adaptive token-level computation.
+\newblock \emph{arXiv:2507.10524}, 2025.
+
+\bibitem[Bansal et al.(2022)]{bansal2022}
+A.~Bansal, A.~Schwarzschild, E.~Borgnia, Z.~Emam, F.~Huang, M.~Goldblum,
+  and T.~Goldstein.
+\newblock End-to-end algorithm synthesis with recurrent networks:
+  Extrapolation without overthinking.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem[Barrington(1989)]{barrington1989}
+D.~A. Barrington.
+\newblock Bounded-width polynomial-size branching programs recognize
+  exactly those languages in {NC}$^1$.
+\newblock \emph{Journal of Computer and System Sciences}, 38(1), 1989.
+
+\bibitem[Bengio et al.(2009)]{bengio2009curriculum}
+Y.~Bengio, J.~Louradour, R.~Collobert, and J.~Weston.
+\newblock Curriculum learning.
+\newblock In \emph{ICML}, 2009.
+
+\bibitem[Dehghani et al.(2019)]{dehghani2018universal}
+M.~Dehghani, S.~Gouws, O.~Vinyals, J.~Uszkoreit, and L.~Kaiser.
+\newblock Universal transformers.
+\newblock In \emph{ICLR}, 2019. \emph{arXiv:1807.03819}.
+
+\bibitem[Fan et al.(2025)]{fan2025looped}
+Y.~Fan, Y.~Du, K.~Ramchandran, and K.~Lee.
+\newblock Looped transformers for length generalization.
+\newblock In \emph{ICLR}, 2025. \emph{arXiv:2409.15647}.
+
+\bibitem[Geiping et al.(2025)]{geiping2025huginn}
+J.~Geiping, S.~McLeish, N.~Jain, J.~Kirchenbauer, S.~Singh, B.~R.
+  Bartoldson, B.~Kailkhura, A.~Bhatele, and T.~Goldstein.
+\newblock Scaling up test-time compute with latent reasoning: A recurrent
+  depth approach.
+\newblock In \emph{NeurIPS}, 2025. \emph{arXiv:2502.05171}.
+
+\bibitem[Giannou et al.(2023)]{giannou2023programmable}
+A.~Giannou, S.~Rajput, J.~Sohn, K.~Lee, J.~D. Lee, and D.~Papailiopoulos.
+\newblock Looped transformers as programmable computers.
+\newblock In \emph{ICML}, 2023.
+
+\bibitem[Graves(2016)]{graves2016act}
+A.~Graves.
+\newblock Adaptive computation time for recurrent neural networks.
+\newblock \emph{arXiv:1603.08983}, 2016.
+
+\bibitem[Ladner and Fischer(1980)]{ladner1980}
+R.~E. Ladner and M.~J. Fischer.
+\newblock Parallel prefix computation.
+\newblock \emph{Journal of the ACM}, 27(4), 1980.
+
+\bibitem[Lee(2026)]{lee2026heldout}
+J.~Lee.
+\newblock A held-out transition-pair falsifier for long-horizon non-abelian
+  state tracking.
+\newblock \emph{arXiv:2606.07254}, 2026.
+
+\bibitem[Li et al.(2025)]{li2025track}
+B.~Z. Li, Z.~C. Guo, and J.~Andreas.
+\newblock ({How}) do language models track state?
+\newblock \emph{arXiv:2503.02854}, 2025.
+
+\bibitem[Liu et al.(2023)]{liu2023shortcuts}
+B.~Liu, J.~T. Ash, S.~Goel, A.~Krishnamurthy, and C.~Zhang.
+\newblock Transformers learn shortcuts to automata.
+\newblock In \emph{ICLR}, 2023.
+
+\bibitem[Merrill et al.(2024)]{merrill2024illusion}
+W.~Merrill, J.~Petty, and A.~Sabharwal.
+\newblock The illusion of state in state-space models.
+\newblock In \emph{ICML}, 2024.
+
+\bibitem[Merrill and Sabharwal(2025)]{merrill2025logdepth}
+W.~Merrill and A.~Sabharwal.
+\newblock A little depth goes a long way: The expressive power of log-depth
+  transformers.
+\newblock In \emph{NeurIPS}, 2025. \emph{arXiv:2503.03961}.
+
+\bibitem[Movahedi et al.(2026)]{movahedi2026fprm}
+S.~Movahedi, V.~Milovanovi\'c, S.~L. Feigin, A.~Theus, T.~Hofmann, V.~Boeva,
+  T.~K. Rusch, and A.~Orvieto.
+\newblock Fixed-point reasoners: Stable and adaptive deep looped transformers.
+\newblock \emph{arXiv:2606.18206}, 2026.
+
+\bibitem[Pathak(2026)]{pathak2026convergent}
+S.~Pathak.
+\newblock Convergent latents, divergent answers: Where consistency-based
+  uncertainty works in a depth-recurrent language model.
+\newblock Preprint, 2026. \todo{arXiv number when available}
+
+\bibitem[Power et al.(2022)]{power2022grokking}
+A.~Power, Y.~Burda, H.~Edwards, I.~Babuschkin, and V.~Misra.
+\newblock Grokking: Generalization beyond overfitting on small algorithmic
+  datasets.
+\newblock \emph{arXiv:2201.02177}, 2022.
+
+\bibitem[Saunshi et al.(2025)]{saunshi2025reasoning}
+N.~Saunshi, N.~Dikkala, Z.~Li, S.~Kumar, and S.~J. Reddi.
+\newblock Reasoning with latent thoughts: On the power of looped transformers.
+\newblock In \emph{ICLR}, 2025. \emph{arXiv:2502.17416}.
+
+\bibitem[Schwarzschild et al.(2021)]{schwarzschild2021}
+A.~Schwarzschild, E.~Borgnia, A.~Gupta, F.~Huang, U.~Vishkin, M.~Goldblum,
+  and T.~Goldstein.
+\newblock Can you learn an algorithm? {Generalizing} from easy to hard
+  problems with recurrent networks.
+\newblock In \emph{NeurIPS}, 2021.
+
+\bibitem[Xu and Sato(2025)]{xu2024expressive}
+K.~Xu and I.~Sato.
+\newblock On expressive power of looped transformers: Theoretical analysis
+  and enhancement via timestep encoding.
+\newblock In \emph{ICML}, 2025. \emph{arXiv:2410.01405}.
+
+\bibitem[Zhu et al.(2025)]{zhu2025scaling}
+R.-J. Zhu et al.
+\newblock Scaling latent reasoning via looped language models.
+\newblock \emph{arXiv:2510.25741}, 2025.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Per-Seed Budget Sweep}
+\label{app:seeds}
+
+Table~\ref{tab:allseeds} lists every budget-trained $\Sfive$ seed:
+$\Tstar$-slope over solved lengths, reach, and the $a\log_2 n + b$ fit.
+Classification: efficient (slope ${\le}0.6$), sequential (${\ge}0.8$),
+mixed otherwise.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{l rrl @{\hspace{1.2em}} l rrl}
+\toprule
+run & slope & reach & fit ($a\log_2 n{+}b$) & run & slope & reach & fit \\
+\midrule
+$c{=}1.5$, s0 & .27 & 32 & $2.6\log_2 n{-}3.7$ & $c{=}2.5$, s0 & .55 & 24 & $4.0\log_2 n{-}6.3$ \\
+s1 & .50 & 16 & $2.9\log_2 n{-}3.2$ & s1 & .90 & 16 & $5.3\log_2 n{-}6.1$ \\
+s2 & .43 & 16 & $2.5\log_2 n{-}3.2$ & s2 & .31 & 32 & $3.0\log_2 n{-}3.5$ \\
+s3 & .21 & 32 & $2.0\log_2 n{-}2.2$ & s3 & .54 & 24 & $4.1\log_2 n{-}6.9$ \\
+s4 & .24 & 32 & $2.4\log_2 n{-}3.0$ & s4 & .54 & 24 & $4.1\log_2 n{-}6.9$ \\
+s5 & .50 & 16 & $2.9\log_2 n{-}4.2$ & s5 & .45 & 24 & $3.5\log_2 n{-}4.6$ \\
+s6 & .29 & 24 & $2.2\log_2 n{-}2.7$ & s6 & .39 & 32 & $3.6\log_2 n{-}5.4$ \\
+s7 & .22 & 32 & $2.1\log_2 n{-}2.8$ & s7 & .36 & 32 & $3.3\log_2 n{-}4.9$ \\
+s8 & .50 & 12 & $2.5\log_2 n{-}3.1$ & s8 & .50 & 24 & $3.7\log_2 n{-}5.5$ \\
+s9 & .25 & 32 & $2.3\log_2 n{-}3.4$ & s9 & .50 & 24 & $3.7\log_2 n{-}5.5$ \\
+\midrule
+$c{=}2$, s0 & .31 & 32 & $3.0\log_2 n{-}3.5$ & $c{=}3$, s0 & 1.00 & 16 & $5.8\log_2 n{-}7.4$ \\
+s1 & .40 & 24 & $3.0\log_2 n{-}4.6$ & s1 & .47 & 32 & $4.3\log_2 n{-}7.2$ \\
+s2 & .42 & 24 & $3.1\log_2 n{-}4.2$ & s2 & 1.00 & 12 & $4.9\log_2 n{-}6.1$ \\
+s3 & .36 & 24 & $2.6\log_2 n{-}3.1$ & s3 & .70 & 24 & $5.3\log_2 n{-}8.9$ \\
+s4 & .23 & 32 & $2.2\log_2 n{-}1.6$ & s4 & .33 & 32 & $3.3\log_2 n{-}2.7$ \\
+s5 & .83 & 16 & $4.8\log_2 n{-}7.2$ & s5 & .43 & 32 & $4.0\log_2 n{-}6.2$ \\
+s6 & .39 & 24 & $3.0\log_2 n{-}4.5$ & s6 & .50 & 24 & $3.7\log_2 n{-}5.5$ \\
+s7 & .29 & 32 & $2.7\log_2 n{-}3.2$ & s7 & .50 & 32 & $4.6\log_2 n{-}8.9$ \\
+s8 & .27 & 32 & $2.6\log_2 n{-}3.4$ & s8 & 1.08 & 16 & $6.2\log_2 n{-}9.3$ \\
+s9 & .27 & 32 & $2.6\log_2 n{-}3.7$ & s9 & .43 & 32 & $4.0\log_2 n{-}6.2$ \\
+\bottomrule
+\end{tabular}
+\caption{All 40 budget-trained $\Sfive$ seeds (5M).  Reach $=$ largest
+length solved at any tested loop count.  $c{=}1$ (3 seeds, infeasible
+budget): slopes $.50/.25/.25$ with reach $12/16/16$.}
+\label{tab:allseeds}
+\end{table}
+
+\section{Cross-Group, Scale, and Control Runs}
+\label{app:breadth}
+
+Table~\ref{tab:breadth} summarizes every run outside the main $\Sfive$ 5M
+budget sweep: the $\Afive$ replication, the abelian control, the 15M and
+50M scale runs, and the $\nmax{=}64$ curriculum run.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{l l r r l}
+\toprule
+setting & regime & slope & reach & note \\
+\midrule
+$\Afive$ 5M (3 seeds) & baseline & 1.000 & 32 & $\Tstar{=}n$ exactly, all seeds \\
+$\Afive$ 5M s0/s1/s2 & $c{=}2$ & .27/.25/.28 & 32/32/24 & $2.3$ to $2.6\log_2 n$ \\
+$\mathbb{Z}_{60}$ 5M & baseline & .65 & 32 & abelian: partially parallel by default \\
+$\mathbb{Z}_{60}$ 5M & $c{=}2$ & .21 & 32 & $1.9\log_2 n$ \\
+$\Sfive$ 15M s1/s2 & baseline & 1.00/1.08 & 40/40 & scan generalizes past $\nmax{=}32$ \\
+$\Sfive$ 15M s0 & baseline & 1.54 & 24 & degenerate slower-than-scan seed \\
+$\Sfive$ 15M s0/s1/s2 & $c{=}2$ & .24/.26/.32 & 24/40/32 & s1 reaches past $\nmax$ \\
+$\Sfive$ 50M s0 & baseline & 1.000 & 32 & $\Tstar{=}n$ exactly \\
+$\Sfive$ 50M s0/s1/s2 & $c{=}2$ & .50/.50/.22 & 16/16/32 & coefficient stable; reach lottery \\
+$\Sfive$ 5M, $\nmax{=}64$ & $c{=}2$ & .17 & 64 & $\Tstar{=}13$ at $n{=}64$; $2.5\log_2 n$ \\
+\bottomrule
+\end{tabular}
+\caption{Breadth runs.  Slopes are over solved lengths; the loop-enc and
+FiLM seeds appear in \S\ref{sec:hb1}.}
+\label{tab:breadth}
+\end{table}
+
+\section{Protocol Details}
+\label{app:protocol}
+
+\paragraph{Data.}  Sequences are sampled uniformly over group elements;
+training batches reject held-out transition pairs by construction
+(successor sampling over allowed pairs); the held-out eval split forces at
+least one banned pair per sequence.  Holdout fraction $0.05$ of ordered
+pairs, split seed fixed at 777 for the entire study, guaranteed ${\ge}2$
+allowed successors per element.  BOS is prepended; its label is ignored in
+the loss.
+
+\paragraph{Loop ladder.}  512 fresh in-distribution sequences per $(n,T)$
+cell; $\Tstar$ threshold $0.9$ on last-position accuracy; held-out
+accuracy evaluated at $\Tstar$ with 512 forced-pair sequences.  Ladder:
+$T=1..32$ densely, then every 4 up to $1.5n$, plus $\{n/2, n, 2n\}$ (so
+$n{=}32$ is tested to $T{=}64$, and reach limits are not ladder
+truncation; see \S\ref{sec:reliability} for the failure profile at the
+reach boundary).
+
+\paragraph{Wavefront probe.}  4{,}000 in-distribution sequences at
+$n{=}16$, $T{=}16$; states collected at all $17$ loop indices (including
+the embedding state); per-cell multiclass linear probe (Adam, 200 epochs,
+lr $0.05$, weight decay $10^{-3}$), 70/30 split, features standardized
+with train-split statistics.  Solve threshold $0.9$ test accuracy.  The
+training-dynamics probes (Figure~\ref{fig:dynamics}) run the identical
+protocol on checkpoints at steps 0.5k, 1k, 2k, 4k, 8k, 12k, 16k, 24k, 32k,
+40k.
+
+\paragraph{Compute.}  All runs on a shared 8$\times$A100-80GB node via
+PBS; a 5M training run takes roughly 10 to 40 minutes on an idle GPU; the
+complete study (75 training runs, 75 ladder evaluations, 19 probes)
+consumed approximately 60 to 80 A100-hours including contention overhead.
+
+\end{document}
